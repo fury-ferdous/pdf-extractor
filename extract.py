@@ -1,0 +1,315 @@
+"""
+Open-source PDF -> structured quotation extractor. No AI/LLM, no API keys.
+
+  text-layer PDF -> pdfplumber (words + ruled tables)
+  scanned PDF    -> RapidOCR (PaddleOCR models on ONNX) for words with positions
+Both feed one layout-aware table parser that maps columns by header synonyms.
+
+Output matches what src/Validate.js expects, so the same validation / REVIEW
+logic applies regardless of how the data was read. Anything the parser is not
+sure about goes into `warnings` and the document lands in Needs Review.
+"""
+import io
+import os
+import re
+from datetime import date
+
+import pdfplumber
+
+MONTHS = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
+CURRENCIES = {"BDT": "BDT", "TK": "BDT", "USD": "USD", "EUR": "EUR", "GBP": "GBP", "INR": "INR", "AED": "AED"}
+
+# (field, predicate on normalised header text); first match wins, order matters.
+COLUMN_RULES = [
+    ("sl", lambda h: h in ("sl", "sl no", "sl.", "sr", "sr no", "no", "s/n", "#", "serial")),
+    ("line_total", lambda h: ("total" in h or "amount" in h) and "unit" not in h),
+    ("unit_price", lambda h: "u/p" in h or "unit price" in h or "unit rate" in h or h.startswith("rate") or h.startswith("price")),
+    ("qty", lambda h: h.startswith("qty") or h.startswith("quantity") or h == "qnty"),
+    ("delivery", lambda h: "delivery" in h or "lead time" in h or "availability" in h),
+    ("brand", lambda h: "brand" in h or "make" in h or "manufacturer" in h),
+    ("designation", lambda h: "designation" in h or "part no" in h or "part number" in h or "article" in h or h == "code" or "model" in h),
+    ("description", lambda h: "description" in h or "requirement" in h or h in ("item", "items", "particulars", "product")),
+]
+
+
+def norm_header(s):
+    return re.sub(r"\s+", " ", (s or "").replace("\n", " ")).strip().lower()
+
+
+def map_columns(headers):
+    """headers: list of header strings -> {col_index: field}. None if not a table header."""
+    mapping = {}
+    for i, h in enumerate(headers):
+        h = norm_header(h)
+        for field, pred in COLUMN_RULES:
+            if pred(h) and field not in mapping.values():
+                mapping[i] = field
+                break
+    fields = set(mapping.values())
+    if "qty" in fields and "unit_price" in fields and ("description" in fields or "designation" in fields):
+        return mapping
+    return None
+
+
+def to_number(s):
+    if s is None:
+        return None
+    s = re.sub(r"[^\d.,\-]", "", str(s))
+    if not s or s in "-.,":
+        return None
+    if s.rfind(",") > s.rfind("."):
+        s = s.replace(".", "").replace(",", ".")
+    else:
+        s = s.replace(",", "")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def parse_date(s):
+    if not s:
+        return None
+    m = re.search(r"([A-Za-z]{3,9})\.?\s+(\d{1,2})\s*,?\s*(\d{4})", s)
+    if m and m.group(1)[:3].lower() in MONTHS:
+        try:
+            return date(int(m.group(3)), MONTHS[m.group(1)[:3].lower()], int(m.group(2))).isoformat()
+        except ValueError:
+            return None
+    m = re.search(r"(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})", s)  # dd/mm/yyyy (Bangladesh/EU order)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1))).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+# ---------------------------------------------------------------- reading
+
+def read_pages(pdf_bytes):
+    """-> list of dicts {words, tables, ocr}. words: x0,x1,top,bottom,text in PDF points."""
+    pages = []
+    ocr_engine = None
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for page in pdf.pages:
+            words = page.extract_words(x_tolerance=2, y_tolerance=2)
+            if len("".join(w["text"] for w in words)) >= 20:
+                try:
+                    tables = page.extract_tables()
+                except Exception:
+                    tables = []
+                pages.append({"words": words, "tables": tables, "ocr": False})
+                continue
+            if ocr_engine is None:
+                from rapidocr_onnxruntime import RapidOCR
+                ocr_engine = RapidOCR()
+            res = int(os.environ.get("OCR_DPI", "150"))  # dpi; 150 keeps memory under Render free 512 MB
+            img = page.to_image(resolution=res).original.convert("RGB")
+            import numpy as np
+            result, _ = ocr_engine(np.array(img))
+            k = 72.0 / res
+            ow = []
+            for box, text, _conf in result or []:
+                xs = [p[0] for p in box]; ys = [p[1] for p in box]
+                # split each OCR line into words, spreading them across the box width
+                parts = text.split()
+                if not parts:
+                    continue
+                x0, x1 = min(xs) * k, max(xs) * k
+                total = sum(len(p) for p in parts) or 1
+                cur = x0
+                for p in parts:
+                    w = (x1 - x0) * len(p) / total
+                    ow.append({"text": p, "x0": cur, "x1": cur + w, "top": min(ys) * k, "bottom": max(ys) * k})
+                    cur += w
+            pages.append({"words": ow, "tables": [], "ocr": True})
+    return pages
+
+
+def group_lines(words, tol=4):
+    lines = []
+    for w in sorted(words, key=lambda w: (w["top"], w["x0"])):
+        for ln in lines:
+            if abs(ln["top"] - w["top"]) <= tol:
+                ln["words"].append(w)
+                break
+        else:
+            lines.append({"top": w["top"], "words": [w]})
+    for ln in lines:
+        ln["words"].sort(key=lambda w: w["x0"])
+        ln["text"] = " ".join(w["text"] for w in ln["words"])
+    return sorted(lines, key=lambda l: l["top"])
+
+
+# ---------------------------------------------------------------- tables
+
+def rows_from_ruled_tables(tables):
+    for t in tables:
+        for hi, row in enumerate(t):
+            mapping = map_columns([c or "" for c in row])
+            if mapping:
+                out = []
+                for r in t[hi + 1:]:
+                    cells = {f: (r[i] or "").replace("\n", " ").strip() for i, f in mapping.items() if i < len(r)}
+                    if any(cells.values()):
+                        out.append(cells)
+                return out, " ".join(c or "" for c in row)
+    return None, None
+
+
+def rows_from_words(lines):
+    """Layout fallback (OCR, or text PDFs without ruling lines)."""
+    for li, ln in enumerate(lines):
+        # merge neighbouring header words into header cells
+        cells, cur = [], None
+        for w in ln["words"]:
+            if cur and w["x0"] - cur["x1"] < 7:
+                cur["text"] += " " + w["text"]; cur["x1"] = w["x1"]
+            else:
+                cur = dict(text=w["text"], x0=w["x0"], x1=w["x1"]); cells.append(cur)
+        mapping = map_columns([c["text"] for c in cells])
+        if not mapping:
+            continue
+        cols = [(cells[i]["x0"], cells[i]["x1"], f) for i, f in mapping.items()]
+        rows = []
+        for ln2 in lines[li + 1:]:
+            if re.match(r"(?i)^(terms|total|grand|note|vat|payment|validity)\b", ln2["text"]):
+                break
+            row = {}
+            for w in ln2["words"]:
+                best, best_ov = None, 0
+                for x0, x1, f in cols:
+                    ov = min(w["x1"], x1 + 4) - max(w["x0"], x0 - 4)
+                    if ov > best_ov:
+                        best, best_ov = f, ov
+                if best is None:  # left of every header span: nearest start to the left
+                    left = [(x0, f) for x0, x1, f in cols if x0 <= w["x0"] + 3]
+                    best = max(left)[1] if left else cols[0][2]
+                row[best] = (row.get(best, "") + " " + w["text"]).strip()
+            if row:
+                rows.append(row)
+        return rows, " ".join(c["text"] for c in cells)
+    return None, None
+
+
+def build_items(raw_rows, warnings):
+    items = []
+    for r in raw_rows:
+        sl = to_number(r.get("sl"))
+        has_core = to_number(r.get("qty")) is not None or to_number(r.get("unit_price")) is not None
+        if sl is None and not has_core and items:
+            # wrapped text of the previous row
+            for f in ("description", "designation", "delivery"):
+                if r.get(f):
+                    items[-1][f] = (items[-1].get(f) or "") + " " + r[f]
+                    break
+            continue
+        if sl is None and not has_core:
+            continue
+        items.append({
+            "sl": sl,
+            "description": r.get("description") or None,
+            "designation": r.get("designation") or None,
+            "brand": r.get("brand") or None,
+            "qty": to_number(r.get("qty")),
+            "unit_price": to_number(r.get("unit_price")),
+            "line_total": to_number(r.get("line_total")),
+            "delivery": r.get("delivery") or None,
+        })
+    return items
+
+
+# ---------------------------------------------------------------- header
+
+def parse_header(lines, header_text):
+    texts = [l["text"] for l in lines]
+    full = "\n".join(texts)
+    out = {}
+
+    m = re.search(r"(?im)^\s*date\s*:\s*(.+)$", full)
+    out["date"] = parse_date(m.group(1)) if m else None
+
+    low = full.lower()
+    out["doc_type"] = ("invoice" if "invoice" in low[:300] else
+                       "purchase_order" if "purchase order" in low[:300] else
+                       "delivery_note" if "delivery note" in low[:300] else
+                       "quotation" if "quotation" in low[:300] else "other")
+
+    ref = re.search(r"(?im)^[ \t]*(?:your[ \t]+)?ref(?:erence)?\.?[ \t]*(?:no\.?)?[ \t]*:[ \t]*(\S.*)$", full)
+    out["reference"] = ref.group(1).strip() if ref else None
+
+    out["customer"] = None
+    for i, t in enumerate(texts):
+        if re.match(r"(?i)^\s*(your\s+)?ref", t) and i + 1 < len(texts):
+            out["customer"] = texts[i + 1].strip()
+            break
+    if not out["customer"]:  # no "Ref" line: first line after the date
+        for i, t in enumerate(texts):
+            if re.match(r"(?i)^\s*date\s*:", t) and i + 1 < len(texts):
+                out["customer"] = texts[i + 1].strip()
+                break
+
+    sub = re.search(r"(?im)^\s*(?:subject)?\s*:\s*(.+)$", full)
+    out["subject"] = re.sub(r"(?i)^subject\s*:\s*", "", sub.group(1)).strip() if sub else None
+
+    sup = re.search(r"(?im)on\s+behalf\s+of\s+(.+)$", full)
+    out["supplier"] = sup.group(1).strip() if sup else None
+    contact = None
+    for i, t in enumerate(texts):
+        if re.search(r"(?i)on\s+behalf\s+of", t) and i > 0:
+            contact = texts[i - 1].strip()
+    out["contact"] = contact
+
+    v = re.search(r"(?im)^\s*validity\s*:\s*(.+)$", full)
+    out["validity_text"] = v.group(1).strip() if v else None
+    d = re.search(r"(\d+)\s*days", v.group(1), re.I) if v else None
+    out["validity_days"] = float(d.group(1)) if d else None
+    p = re.search(r"(?im)^\s*payment\s*:\s*(.+)$", full)
+    out["payment_terms"] = p.group(1).strip() if p else None
+
+    vat = re.search(r"(?im)^\s*(?:vat|tax)[^:\n]*:\s*(.+)$", full)
+    vt = (vat.group(1).lower() if vat else "")
+    out["vat_status"] = "included" if "includ" in vt else "excluded" if "exclud" in vt else "unspecified"
+
+    cur = re.search(r"\b(BDT|TK|USD|EUR|GBP|INR|AED)\b", (header_text or "").upper())
+    out["currency"] = CURRENCIES[cur.group(1)] if cur else None
+
+    tot = re.search(r"(?im)^\s*(?:grand\s+)?total(?:\s+amount)?\s*[:\-]?\s*(?:BDT|TK|USD)?\s*([\d,]+(?:\.\d+)?)\s*$", full)
+    out["stated_total"] = to_number(tot.group(1)) if tot else None
+    return out
+
+
+# ---------------------------------------------------------------- public
+
+def extract(pdf_bytes):
+    pages = read_pages(pdf_bytes)
+    warnings, items, header_text, used_ocr, layout = [], [], "", False, False
+    all_lines = []
+    for pg in pages:
+        lines = group_lines(pg["words"])
+        all_lines += lines
+        used_ocr = used_ocr or pg["ocr"]
+        rows, htxt = rows_from_ruled_tables(pg["tables"])
+        if rows is None:
+            rows, htxt = rows_from_words(lines)
+            layout = layout or rows is not None
+        if rows is not None:
+            header_text = header_text or htxt
+            items += build_items(rows, warnings)
+    if not items:
+        warnings.append("Could not find an item table (no header with qty + price columns).")
+    if used_ocr:
+        warnings.append("Scanned page read with OCR; verify numbers against the PDF.")
+    elif layout:
+        warnings.append("Item table had no ruled lines; columns inferred from layout.")
+    if len(pages) > 1:
+        warnings.append(f"{len(pages)} pages read; check the item list is complete.")
+
+    result = parse_header(all_lines, header_text)
+    result["items"] = items
+    result["warnings"] = " ".join(warnings) or None
+    result["notes"] = None
+    # OCR / inferred layout are weaker evidence than a ruled text-layer table.
+    result["confidence"] = "high" if items and not used_ocr and not layout else "medium" if items else "low"
+    return result
