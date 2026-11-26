@@ -51,20 +51,47 @@ def map_columns(headers):
     return None
 
 
-def to_number(s):
+THOUSANDS_COMMA = re.compile(r"^\d{1,3}(,\d{3})+$|^\d{1,3}(,\d{2})+,\d{3}$")  # 12,500 | 1,234,567 | 1,25,000 (lakh)
+DECIMAL_COMMA = re.compile(r"^\d+,\d{1,2}$")  # 12,50
+
+
+def to_number(s, ocr=False, notes=None):
+    """Parse a printed amount. Commas are thousands separators (also Indian/Bangladeshi 1,25,000);
+    a dot is the decimal point. Ambiguous input returns None so the row gets flagged, never guessed."""
     if s is None:
         return None
     s = re.sub(r"[^\d.,\-]", "", str(s))
-    if not s or s in "-.,":
+    neg = s.startswith("-")
+    s = s.lstrip("-").strip(".,")
+    if not s or "-" in s:
         return None
-    if s.rfind(",") > s.rfind("."):
-        s = s.replace(".", "").replace(",", ".")
-    else:
-        s = s.replace(",", "")
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):          # 1.234,50 (EU)
+            s = s.replace(".", "").replace(",", ".")
+        else:                                     # 1,234.50
+            s = s.replace(",", "")
+    elif "," in s:
+        if THOUSANDS_COMMA.match(s):
+            s = s.replace(",", "")
+        elif DECIMAL_COMMA.match(s):
+            s = s.replace(",", ".")
+        else:
+            return None
+    elif s.count(".") > 1:                        # 1.234.567
+        if re.match(r"^\d{1,3}(\.\d{3})+$", s):
+            s = s.replace(".", "")
+        else:
+            return None
+    elif ocr and re.match(r"^\d{1,3}\.\d{3}$", s):
+        # OCR often reads a thousands comma as a point; a 3-decimal price is almost never real.
+        if notes is not None:
+            notes.append(s)
+        s = s.replace(".", "")
     try:
-        return float(s)
+        v = float(s)
     except ValueError:
         return None
+    return -v if neg else v
 
 
 def parse_date(s):
@@ -193,11 +220,13 @@ def rows_from_words(lines):
     return None, None
 
 
-def build_items(raw_rows, warnings):
+def build_items(raw_rows, warnings, ocr=False):
     items = []
+    fixed = []
+    num = lambda v: to_number(v, ocr=ocr, notes=fixed)
     for r in raw_rows:
-        sl = to_number(r.get("sl"))
-        has_core = to_number(r.get("qty")) is not None or to_number(r.get("unit_price")) is not None
+        sl = num(r.get("sl"))
+        has_core = num(r.get("qty")) is not None or num(r.get("unit_price")) is not None
         if sl is None and not has_core and items:
             # wrapped text of the previous row
             for f in ("description", "designation", "delivery"):
@@ -212,11 +241,13 @@ def build_items(raw_rows, warnings):
             "description": r.get("description") or None,
             "designation": r.get("designation") or None,
             "brand": r.get("brand") or None,
-            "qty": to_number(r.get("qty")),
-            "unit_price": to_number(r.get("unit_price")),
-            "line_total": to_number(r.get("line_total")),
+            "qty": num(r.get("qty")),
+            "unit_price": num(r.get("unit_price")),
+            "line_total": num(r.get("line_total")),
             "delivery": r.get("delivery") or None,
         })
+    if fixed:
+        warnings.append(f"OCR: {len(fixed)} amount(s) like {fixed[0]} read as thousands (comma misread as point); verify.")
     return items
 
 
@@ -296,7 +327,7 @@ def extract(pdf_bytes):
             layout = layout or rows is not None
         if rows is not None:
             header_text = header_text or htxt
-            items += build_items(rows, warnings)
+            items += build_items(rows, warnings, pg["ocr"])
     if not items:
         warnings.append("Could not find an item table (no header with qty + price columns).")
     if used_ocr:
