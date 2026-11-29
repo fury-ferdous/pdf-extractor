@@ -253,6 +253,36 @@ def build_items(raw_rows, warnings, ocr=False):
 
 # ---------------------------------------------------------------- header
 
+# A document is typed by its TITLE line (a short line that is essentially just the title), not by words
+# that merely appear somewhere in the text: a payment-terms letter may mention "invoice" but is not one.
+TITLE_RULES = [
+    ("invoice", re.compile(r"^\W*(tax\s+|commercial\s+|proforma\s+|sales\s+)?invoice\W*$", re.I)),
+    ("purchase_order", re.compile(r"^\W*(purchase\s+order|work\s+order|p\.?o\.?)\W*$", re.I)),
+    ("delivery_note", re.compile(r"^\W*(delivery\s+(note|challan)|packing\s+list|challan)\W*$", re.I)),
+    ("quotation", re.compile(r"^\W*(price\s+)?(quotation|quote|offer|offer\s+letter)\W*$", re.I)),
+]
+
+
+def detect_doc_type(texts, has_items):
+    """Title line wins; otherwise a document with a priced item table is treated as a quotation; else 'other'."""
+    for t in texts[:15]:
+        t = t.strip()
+        if 2 < len(t) <= 40:
+            for kind, rx in TITLE_RULES:
+                if rx.match(t):
+                    return kind
+    return "quotation" if has_items else "other"
+
+
+def guess_title(texts):
+    """First meaningful line, used to describe documents that are not item-based (letters, forms, policies)."""
+    for t in texts[:12]:
+        t = t.strip()
+        if len(re.findall(r"[A-Za-z]", t)) >= 6 and not re.match(r"(?i)^(date|ref|to|from|page)\b", t):
+            return t[:120]
+    return None
+
+
 def parse_header(lines, header_text):
     texts = [l["text"] for l in lines]
     full = "\n".join(texts)
@@ -260,12 +290,6 @@ def parse_header(lines, header_text):
 
     m = re.search(r"(?im)^\s*date\s*:\s*(.+)$", full)
     out["date"] = parse_date(m.group(1)) if m else None
-
-    low = full.lower()
-    out["doc_type"] = ("invoice" if "invoice" in low[:300] else
-                       "purchase_order" if "purchase order" in low[:300] else
-                       "delivery_note" if "delivery note" in low[:300] else
-                       "quotation" if "quotation" in low[:300] else "other")
 
     ref = re.search(r"(?im)^[ \t]*(?:your[ \t]+)?ref(?:erence)?\.?[ \t]*(?:no\.?)?[ \t]*:[ \t]*(\S.*)$", full)
     out["reference"] = ref.group(1).strip() if ref else None
@@ -329,7 +353,7 @@ def extract(pdf_bytes):
             header_text = header_text or htxt
             items += build_items(rows, warnings, pg["ocr"])
     if not items:
-        warnings.append("Could not find an item table (no header with qty + price columns).")
+        warnings.append("NOITEMS")
     if used_ocr:
         warnings.append("Scanned page read with OCR; verify numbers against the PDF.")
     elif layout:
@@ -339,8 +363,14 @@ def extract(pdf_bytes):
 
     result = parse_header(all_lines, header_text)
     result["items"] = items
+    texts = [l["text"] for l in all_lines]
+    result["doc_type"] = detect_doc_type(texts, bool(items))
+    result["title"] = guess_title(texts)
+    if result["doc_type"] == "other":
+        warnings = [w for w in warnings if w != "NOITEMS"]
+    warnings = ["Could not find an item table (no header with qty + price columns)." if w == "NOITEMS" else w for w in warnings]
     result["warnings"] = " ".join(warnings) or None
     result["notes"] = None
     # OCR / inferred layout are weaker evidence than a ruled text-layer table.
-    result["confidence"] = "high" if items and not used_ocr and not layout else "medium" if items else "low"
+    result["confidence"] = "high" if items and not used_ocr and not layout else "medium" if items else ("medium" if result["doc_type"] == "other" else "low")
     return result
