@@ -114,12 +114,47 @@ def parse_date(s):
 
 # ---------------------------------------------------------------- reading
 
+_OCR = None
+
+
+def _ocr_engine():
+    """One OCR engine per process: loading the models on every request wastes time and memory."""
+    global _OCR
+    if _OCR is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _OCR = RapidOCR()
+    return _OCR
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
 def read_pages(pdf_bytes):
-    """-> list of dicts {words, tables, ocr}. words: x0,x1,top,bottom,text in PDF points."""
-    pages = []
-    ocr_engine = None
+    """-> (pages, notes, unread). pages: list of dicts {words, tables, ocr}; words: x0,x1,top,bottom,text in PDF points.
+
+    The free Render instance has 512 MB of RAM and the caller gives up after about a minute, so work is bounded:
+    OCR reads at most OCR_MAX_PAGES scanned pages (the first ones) and the whole read stops after EXTRACT_BUDGET_S
+    seconds. Anything left unread is reported in `notes` so the document is flagged instead of silently truncated.
+    """
+    import gc
+    import time
+    t0 = time.time()
+    max_ocr = _env_int("OCR_MAX_PAGES", 3)
+    budget = _env_int("EXTRACT_BUDGET_S", 40)
+    res = _env_int("OCR_DPI", 150)  # dpi; 120 lost small table text in tests
+    pages, notes = [], []
+    ocr_on = os.environ.get("OCR_ENABLED") == "1"   # off by default: OCR needs 1-2 GB, the free instance has 512 MB
+    ocr_done = ocr_skipped = unread = 0
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for page in pdf.pages:
+        total = len(pdf.pages)
+        for n, page in enumerate(pdf.pages):
+            if time.time() - t0 > budget:
+                notes.append("Stopped after %d of %d pages (time limit); the rest was not read." % (n, total))
+                break
             words = page.extract_words(x_tolerance=2, y_tolerance=2)
             if len("".join(w["text"] for w in words)) >= 20:
                 try:
@@ -127,15 +162,29 @@ def read_pages(pdf_bytes):
                 except Exception:
                     tables = []
                 pages.append({"words": words, "tables": tables, "ocr": False})
+                page.flush_cache()
                 continue
-            if ocr_engine is None:
-                from rapidocr_onnxruntime import RapidOCR
-                ocr_engine = RapidOCR()
-            res = int(os.environ.get("OCR_DPI", "150"))  # dpi; 150 keeps memory under Render free 512 MB
-            img = page.to_image(resolution=res).original.convert("RGB")
+            # scanned page
+            if not ocr_on:
+                unread += 1
+                continue
+            if ocr_done >= max_ocr:
+                ocr_skipped += 1
+                unread += 1
+                continue
             import numpy as np
-            result, _ = ocr_engine(np.array(img))
-            k = 72.0 / res
+            img = page.to_image(resolution=res).original.convert("RGB")
+            # Peak memory is driven by the image size: at 150 dpi an A4 page needs ~750 MB, over the 512 MB limit of the
+            # free instance. Capping the longest side at ~1100 px brings it to ~350 MB with the same text recovered.
+            side = _env_int("OCR_MAX_SIDE", 0)   # 0 = no downscaling; capping at ~1100 px halves memory but lost table rows in tests
+            if side and max(img.size) > side:
+                scale = side / float(max(img.size))
+                img = img.resize((max(1, int(img.size[0] * scale)), max(1, int(img.size[1] * scale))))
+            k = float(page.width) / img.size[0]  # PDF points per pixel of the image actually sent to OCR
+            arr = np.array(img)
+            del img
+            result, _ = _ocr_engine()(arr)
+            del arr
             ow = []
             for box, text, _conf in result or []:
                 xs = [p[0] for p in box]; ys = [p[1] for p in box]
@@ -144,14 +193,21 @@ def read_pages(pdf_bytes):
                 if not parts:
                     continue
                 x0, x1 = min(xs) * k, max(xs) * k
-                total = sum(len(p) for p in parts) or 1
+                total_len = sum(len(p) for p in parts) or 1
                 cur = x0
                 for p in parts:
-                    w = (x1 - x0) * len(p) / total
+                    w = (x1 - x0) * len(p) / total_len
                     ow.append({"text": p, "x0": cur, "x1": cur + w, "top": min(ys) * k, "bottom": max(ys) * k})
                     cur += w
             pages.append({"words": ow, "tables": [], "ocr": True})
-    return pages
+            ocr_done += 1
+            page.flush_cache()
+            gc.collect()
+    if ocr_skipped:
+        notes.append("Scanned document: OCR read the first %d page(s); %d more scanned page(s) were not read." % (ocr_done, ocr_skipped))
+    if unread and not ocr_on:
+        notes.append("Scanned page(s) not read: OCR is switched off on this server (it needs more memory than the free plan has).")
+    return pages, notes, unread
 
 
 def group_lines(words, tol=4):
@@ -338,8 +394,8 @@ def parse_header(lines, header_text):
 # ---------------------------------------------------------------- public
 
 def extract(pdf_bytes):
-    pages = read_pages(pdf_bytes)
-    warnings, items, header_text, used_ocr, layout = [], [], "", False, False
+    pages, notes, unread = read_pages(pdf_bytes)
+    warnings, items, header_text, used_ocr, layout = list(notes), [], "", False, False
     all_lines = []
     for pg in pages:
         lines = group_lines(pg["words"])
@@ -365,6 +421,7 @@ def extract(pdf_bytes):
     result["items"] = items
     texts = [l["text"] for l in all_lines]
     result["doc_type"] = detect_doc_type(texts, bool(items))
+    result["unread"] = bool(unread)   # scanned pages that were not read: the caller must flag the document
     result["title"] = guess_title(texts)
     if result["doc_type"] == "other":
         warnings = [w for w in warnings if w != "NOITEMS"]
@@ -372,5 +429,5 @@ def extract(pdf_bytes):
     result["warnings"] = " ".join(warnings) or None
     result["notes"] = None
     # OCR / inferred layout are weaker evidence than a ruled text-layer table.
-    result["confidence"] = "high" if items and not used_ocr and not layout else "medium" if items else ("medium" if result["doc_type"] == "other" else "low")
+    result["confidence"] = "high" if items and not used_ocr and not layout else "medium" if items else ("low" if unread else "medium" if result["doc_type"] == "other" else "low")
     return result
